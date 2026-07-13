@@ -1,5 +1,5 @@
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
+import { join, relative, basename, sep } from 'node:path';
 import { safeRead, hasAncestorFile } from './utils.js';
 import type { RawService } from './types.js';
 
@@ -14,6 +14,55 @@ const ENTRY_CANDIDATES = [
   'application.py',
 ];
 
+const CELERY_WALK_IGNORED_DIRS = new Set([
+  'node_modules',
+  '__pycache__',
+  'migrations',
+  'venv',
+  '.venv',
+  'env',
+  'site-packages',
+  'staticfiles',
+  'static',
+  'media',
+]);
+
+/**
+ * Walks the project tree (starting at `dir`, where manage.py lives) looking
+ * for the module that actually instantiates the Celery app, e.g.
+ * `app = Celery(...)`. This is what `celery -A` needs to point at — it does
+ * NOT need to be next to settings.py, since Django resolves settings
+ * independently via DJANGO_SETTINGS_MODULE.
+ */
+function findCeleryAppDir(dir: string, depth = 0): string | null {
+  if (depth > 5) return null;
+
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  if (entries.some((e) => e.isFile() && e.name === 'celery.py')) {
+    const content = safeRead(join(dir, 'celery.py'));
+    if (/=\s*Celery\(/.test(content)) return dir;
+  }
+
+  for (const entry of entries) {
+    if (
+      !entry.isDirectory() ||
+      entry.name.startsWith('.') ||
+      CELERY_WALK_IGNORED_DIRS.has(entry.name)
+    )
+      continue;
+    const found = findCeleryAppDir(join(dir, entry.name), depth + 1);
+    if (found) return found;
+  }
+
+  return null;
+}
+
 function pythonRunner(dir: string): string {
   if (existsSync(join(dir, 'poetry.lock'))) return 'poetry run ';
   if (existsSync(join(dir, 'Pipfile'))) return 'pipenv run ';
@@ -22,6 +71,32 @@ function pythonRunner(dir: string): string {
 
 function toModule(candidate: string): string {
   return candidate.replace(/\.py$/, '').replace(/\//g, '.');
+}
+
+/** Converts an absolute dir found by findCeleryAppDir into the dotted path celery -A expects. */
+function toCeleryAppPath(root: string, celeryDir: string): string {
+  const rel = relative(root, celeryDir);
+  if (!rel) return basename(root); // celery.py sits directly next to manage.py
+  return rel.split(sep).join('.');
+}
+
+function detectCeleryService(dir: string, runner: string): RawService[] {
+  const services: RawService[] = [];
+  const celeryDir = findCeleryAppDir(dir);
+  if (celeryDir) {
+    const appPath = toCeleryAppPath(dir, celeryDir);
+    services.push({
+      name: 'worker',
+      command: `${runner}celery -A ${appPath} worker -l info`,
+      type: 'worker',
+    });
+    services.push({
+      name: 'beat',
+      command: `${runner}celery -A ${appPath} beat -l info`,
+      type: 'worker',
+    });
+  }
+  return services;
 }
 
 export function detectPythonServices(dir: string): RawService[] {
@@ -54,6 +129,7 @@ export function detectPythonServices(dir: string): RawService[] {
         guessed: true,
       });
     }
+    services.push(...detectCeleryService(dir, runner));
     return services;
   }
 
@@ -71,6 +147,7 @@ export function detectPythonServices(dir: string): RawService[] {
           command: `${runner}uvicorn ${module}:${fastapiMatch[1]} --reload`,
           type: 'server',
         },
+        ...detectCeleryService(dir, runner),
       ];
     }
 
@@ -79,6 +156,7 @@ export function detectPythonServices(dir: string): RawService[] {
       const module = toModule(candidate);
       return [
         { name: 'server', command: `${runner}flask --app ${module} run --debug`, type: 'server' },
+        ...detectCeleryService(dir, runner),
       ];
     }
 
